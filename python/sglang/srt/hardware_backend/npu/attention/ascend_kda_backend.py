@@ -1,3 +1,6 @@
+import logging
+from dataclasses import dataclass
+from itertools import accumulate
 from typing import Optional
 
 import torch
@@ -11,13 +14,16 @@ from sgl_kernel_npu.operators.attention.kda import (
 from sgl_kernel_npu.operators.mamba import causal_conv1d
 
 from sglang.kernels.ops.attention.fla.l2norm import l2norm_fwd
+from sglang.srt.environ import envs
 from sglang.srt.layers.attention.linear.kda_backend import (
     KDAAttnBackend,
     ragged_verify_dense_scatter_indices,
 )
 from sglang.srt.layers.radix_linear_attention import RadixLinearAttention
+from sglang.srt.model_executor import forward_context
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 
+logger = logging.getLogger(__name__)
 _SCATTER_FINAL_BLOCK_V = 32
 
 
@@ -128,11 +134,189 @@ def scatter_final_ssm_state(
     )
 
 
+@dataclass
+class _FlashKDAPrefillPlan:
+    cu_seqlens: torch.Tensor
+    metadata: torch.Tensor
+    offsets: list[int]
+    chunk_indices: Optional[torch.Tensor] = None
+    slots: Optional[tuple] = None
+    reuse_slots: bool = False
+
+
+def _zs_target_prefill() -> bool:
+    if not forward_context.has_forward_context():
+        return False
+    from sglang.srt.hardware_backend.npu.attention.dcp import get_mla_dcp_backend
+
+    backend = get_mla_dcp_backend(forward_context.get_attn_backend())
+    metadata = getattr(backend, "forward_metadata", None)
+    return getattr(backend, "is_draft_worker", True) is False and getattr(
+        metadata, "zs_cp64", False
+    )
+
+
 class _AscendKDAExtendKernel:
     """Ascend-only KDA prefill decomposition backed by sgl-kernel-npu."""
 
     uses_state_checkpoints: bool = False
     wants_int64_query_start_loc: bool = False
+
+    def __init__(self, use_flash_kda: bool = False):
+        self.flash_kda = None
+        self._logged_flash = False
+        self._logged_reuse = False
+        self.reuse_slots = (
+            use_flash_kda and envs.SGLANG_ASCEND_FLASH_KDA_REUSE_SLOTS.get()
+        )
+        if use_flash_kda:
+            from attention.flash_kda.torch_extension import (
+                flash_kda,
+                flash_kda_metadata,
+            )
+
+            self.flash_kda = flash_kda
+            self.flash_kda_metadata = flash_kda_metadata
+
+    def _make_flash_plan(self, q, v, query_start_loc, host_lengths):
+        # Ordinary extend builds query_start_loc from these same sequence lengths.
+        # Other modes retain the device offsets as the source of truth.
+        if (
+            host_lengths is not None
+            and len(host_lengths) == query_start_loc.numel() - 1
+        ):
+            offsets = list(accumulate(host_lengths, initial=0))
+        else:
+            offsets = query_start_loc.tolist()
+        # FlashKDA TND requires positive sequence lengths and no token padding.
+        if (
+            len(offsets) < 2
+            or offsets[0] != 0
+            or offsets[-1] != q.shape[1]
+            or any(start >= end for start, end in zip(offsets, offsets[1:]))
+        ):
+            return None
+        # Keep the inputs to the public metadata API for the lifetime of this
+        # forward so all matching layers can pass the same schedule.
+        # The library can reuse a validated schedule only with versioned buffers.
+        # The forward owns these tensors until all its layers have submitted.
+        with torch.inference_mode(False):
+            cu_seqlens = query_start_loc.to(dtype=torch.int32, copy=True).contiguous()
+            metadata = self.flash_kda_metadata(
+                cu_seqlens,
+                batch_size=len(offsets) - 1,
+                nheads_qk=q.shape[2],
+                nheads_v=v.shape[2],
+                seqlens=q.shape[1],
+                layout="TND",
+            )
+        return _FlashKDAPrefillPlan(cu_seqlens, metadata, offsets)
+
+    def _select_flash_plan(self, q, k, v, lower_bound, forward_batch, metadata):
+        if not (
+            q.shape[-1] == k.shape[-1] == v.shape[-1] == 128
+            and q.dtype == k.dtype == v.dtype == torch.bfloat16
+            and v.shape[2] <= 96
+            and v.shape[2] % q.shape[2] == 0
+            and (lower_bound is None or -5.0 <= lower_bound < 0.0)
+            and not torch.npu.is_current_stream_capturing()
+        ):
+            return None
+
+        query = metadata.query_start_loc
+        lengths = (
+            forward_batch.extend_seq_lens_cpu
+            if forward_batch.forward_mode.is_extend_without_speculative()
+            and forward_batch.tbo_parent_token_range is None
+            else None
+        )
+        plans = getattr(metadata, "ascend_flash_kda_plans", None)
+        if plans is None:
+            return None
+        version = None if query.is_inference() else query._version
+        key = (query, version, q.device, q.shape[1:3], v.shape[2])
+        if key not in plans:
+            plans[key] = self._make_flash_plan(q, v, query, lengths)
+        plan = plans[key]
+        if plan is not None:
+            plan.reuse_slots = (
+                self.reuse_slots and lengths is not None and _zs_target_prefill()
+            )
+        return plan
+
+    def _flash_slots(self, plan, cache_indices, num_sequences):
+        # Only the mapping belongs to the forward. Each layer reads and writes
+        # its own SSM values. Inference tensors have no mutation version and are
+        # expected to stay fixed for this forward, just like the query offsets.
+        version = None if cache_indices.is_inference() else cache_indices._version
+        if plan.slots is not None:
+            ids, old_version, source, gather, uses = plan.slots
+            if ids is cache_indices and version == old_version:
+                if not self._logged_reuse:
+                    logger.info("FlashKDA slots reused sequences=%d", num_sequences)
+                    self._logged_reuse = True
+                plan.slots = (
+                    None if uses == 2 else (ids, version, source, gather, uses + 1)
+                )
+                return source, gather
+        source = cache_indices[:num_sequences].to(torch.long)
+        gather = source.clamp_min(0)
+        plan.slots = (cache_indices, version, source, gather, 1)
+        return source, gather
+
+    def _flash_forward(
+        self,
+        q,
+        k,
+        v,
+        g,
+        beta,
+        *,
+        A_log,
+        dt_bias,
+        lower_bound,
+        initial_state,
+        plan,
+        output_h,
+    ):
+        with torch.inference_mode():
+            out, final_state, chunk_states = self.flash_kda(
+                q.squeeze(0).contiguous(),
+                k.squeeze(0).contiguous(),
+                v.squeeze(0).contiguous(),
+                g.reshape_as(v).squeeze(0).contiguous(),
+                beta.squeeze(0).contiguous(),
+                plan.metadata,
+                initial_state=initial_state,
+                A_log=A_log.reshape(-1).contiguous(),
+                dt_bias=(
+                    dt_bias.reshape(-1).contiguous() if dt_bias is not None else None
+                ),
+                cu_seqlens=plan.cu_seqlens,
+                scale=k.shape[-1] ** -0.5,
+                output_final_state=True,
+                return_intermediate_states=output_h,
+                use_qk_l2norm_in_kernel=True,
+                use_gate_in_kernel=True,
+                use_beta_sigmoid_in_kernel=True,
+                lower_bound=lower_bound,
+                layout="TND",
+            )
+        if output_h:
+            if plan.chunk_indices is None:
+                # FlashKDA reserves slots at floor(token_start / 64) + row.
+                # SGLang expects a dense sequence-major list of chunk entries.
+                offsets = plan.offsets
+                indices = [
+                    start // 64 + row + chunk
+                    for row, (start, end) in enumerate(zip(offsets, offsets[1:]))
+                    for chunk in range((end - start + 63) // 64)
+                ]
+                plan.chunk_indices = torch.tensor(
+                    indices, device=q.device, dtype=torch.long
+                )
+            chunk_states = chunk_states.index_select(0, plan.chunk_indices).unsqueeze(0)
+        return out.unsqueeze(0), final_state, chunk_states
 
     def extend(
         self,
@@ -147,25 +331,30 @@ class _AscendKDAExtendKernel:
         query_start_loc: torch.Tensor,
         return_intermediate_states: bool = False,
         prefill_plan=None,
+        flash_plan: Optional[_FlashKDAPrefillPlan] = None,
+        A_log: Optional[torch.Tensor] = None,
+        dt_bias: Optional[torch.Tensor] = None,
+        lower_bound: Optional[float] = None,
         track_ssm_h_src: Optional[torch.Tensor] = None,
         **kwargs,
     ):
         chunk_size = 64
-        q = l2norm_fwd(q.contiguous())
-        k = l2norm_fwd(k.contiguous())
-        v = v.contiguous()
-        g = g.contiguous()
-        beta = beta.contiguous()
-        # chunk_kda_fwd accepts one initial state per logical sequence, while
-        # SGLang owns a slot-indexed persistent pool. Gather the active slots in
-        # canonical contiguous [N, H, V, K] layout and scatter final_state back.
+        if flash_plan is None:
+            q = l2norm_fwd(q.contiguous())
+            k = l2norm_fwd(k.contiguous())
+            v = v.contiguous()
+            g = g.contiguous()
+            beta = beta.contiguous()
+
         num_sequences = query_start_loc.shape[0] - 1
-        source_indices = cache_indices[:num_sequences].to(torch.long)
-        # Forward metadata may use -1 for a padded request.  index_select would
-        # otherwise read the last cache slot and scatter would overwrite it.
-        # Slot 0 is a gather placeholder for that padded row; its computed result
-        # is irrelevant because padded rows are skipped during state writeback.
-        gather_indices = source_indices.clamp_min(0)
+        if flash_plan is not None and flash_plan.reuse_slots:
+            source_indices, gather_indices = self._flash_slots(
+                flash_plan, cache_indices, num_sequences
+            )
+        else:
+            source_indices = cache_indices[:num_sequences].to(torch.long)
+            # A -1 padded row can read slot 0 but must never write back.
+            gather_indices = source_indices.clamp_min(0)
         initial_state = (
             ssm_states.index_select(0, gather_indices)
             .to(dtype=torch.float32)
@@ -175,7 +364,28 @@ class _AscendKDAExtendKernel:
         output_h = return_intermediate_states and (
             track_ssm_h_src is None or track_ssm_h_src.numel() > 0
         )
-        if prefill_plan is not None:
+        if flash_plan is not None:
+            out, final_state, chunk_states = self._flash_forward(
+                q,
+                k,
+                v,
+                g,
+                beta,
+                A_log=A_log,
+                dt_bias=dt_bias,
+                lower_bound=lower_bound,
+                initial_state=initial_state,
+                plan=flash_plan,
+                output_h=output_h,
+            )
+            if not self._logged_flash:
+                logger.info(
+                    "FlashKDA extend active tokens=%d sequences=%d",
+                    q.shape[1],
+                    num_sequences,
+                )
+                self._logged_flash = True
+        elif prefill_plan is not None:
             out, final_state, chunk_states = torch.ops.npu.chunk_kda_fwd_prepared(
                 q,
                 k,
@@ -253,12 +463,22 @@ class AscendKDAAttnBackend(KDAAttnBackend):
                 conv_pool_shape[-2],
             )
         )
-        self.kernel_dispatcher.extend_kernel = _AscendKDAExtendKernel()
+        if envs.SGLANG_NPU_GLM53_ZS_REPORT.get() and not model_runner.is_draft_worker:
+            from sglang.srt.hardware_backend.npu.glm53_zs import report_kda_layout
+
+            report_kda_layout(model_runner.model)
+        self.kernel_dispatcher.extend_kernel = _AscendKDAExtendKernel(
+            use_flash_kda=envs.SGLANG_ASCEND_FLASH_KDA.get()
+        )
 
     def init_forward_metadata(self, forward_batch: ForwardBatch):
         super().init_forward_metadata(forward_batch)
         metadata = self.forward_metadata
         metadata.kda_prefill_plan = None
+        kernel = self.kernel_dispatcher.extend_kernel
+        if isinstance(kernel, _AscendKDAExtendKernel) and kernel.flash_kda is not None:
+            metadata.ascend_flash_kda_plans = {}
+            return
         if not forward_batch.forward_mode.is_extend_without_speculative():
             return
 
@@ -429,9 +649,19 @@ class AscendKDAAttnBackend(KDAAttnBackend):
         q = q.unflatten(-1, (-1, layer.head_q_dim)).unsqueeze(0)
         k = k.unflatten(-1, (-1, layer.head_k_dim)).unsqueeze(0)
         v = v.unflatten(-1, (-1, layer.head_v_dim)).unsqueeze(0)
-        g, beta, extend_A_log, extend_dt_bias = self._prepare_extend_gate_inputs(
-            layer, a, b
-        )
+        kernel = self.kernel_dispatcher.extend_kernel
+        flash_plan = None
+        if isinstance(kernel, _AscendKDAExtendKernel) and kernel.flash_kda is not None:
+            flash_plan = kernel._select_flash_plan(
+                q, k, v, layer.lower_bound, forward_batch, self.forward_metadata
+            )
+        if flash_plan is None:
+            g, beta, extend_A_log, extend_dt_bias = self._prepare_extend_gate_inputs(
+                layer, a, b
+            )
+        else:
+            # FlashKDA applies the gate, beta sigmoid and Q/K normalization itself.
+            g, beta, extend_A_log, extend_dt_bias = a, b, layer.A_log, layer.dt_bias
         track_ssm = self.forward_metadata.has_mamba_track_mask
         track_ssm_h_src = self.forward_metadata.track_ssm_h_src if track_ssm else None
         need_intermediate_states = track_ssm and (
@@ -454,6 +684,7 @@ class AscendKDAAttnBackend(KDAAttnBackend):
             is_spec_decode=forward_batch.forward_mode.is_draft_extend_v2(),
             return_intermediate_states=need_intermediate_states,
             prefill_plan=getattr(self.forward_metadata, "kda_prefill_plan", None),
+            flash_plan=flash_plan,
             track_ssm_h_src=track_ssm_h_src,
         )
 
